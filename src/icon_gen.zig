@@ -1,9 +1,43 @@
 const std = @import("std");
 const flate = std.compress.flate;
+const png = @import("png.zig");
 
 const IconInput = struct {
     decoded: DecodedPng,
     target_size: u16,
+};
+
+/// The biggest size to store as BMP, PNG is always smaller above it. Up to here are the standard
+/// sizes from before Windows Vista added PNG, so programs that can't read PNG still find the ones
+/// they look for.
+const max_bmp_size = 48;
+
+const IcoImage = struct {
+    size: u16,
+    data: union(enum) {
+        /// uncompressed, box-filtered to `size`
+        bmp: DecodedPng,
+        /// from writeIdatZlib
+        png_idat_zlib: []const u8,
+    },
+
+    fn init(arena: std.mem.Allocator, input: IconInput) error{OutOfMemory}!IcoImage {
+        const size = input.target_size;
+        return .{
+            .size = size,
+            .data = if (size <= max_bmp_size)
+                .{ .bmp = input.decoded }
+            else
+                .{ .png_idat_zlib = try allocIdatZlib(arena, input.decoded, size) },
+        };
+    }
+
+    fn dataSize(image: *const IcoImage) u32 {
+        return switch (image.data) {
+            .bmp => icoBmpSize(image.size),
+            .png_idat_zlib => |idat_zlib| png.Iterator.init(image.size, idat_zlib).fileSize(),
+        };
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -92,11 +126,13 @@ pub fn main(init: std.process.Init) !void {
     switch (mode) {
         .zig => try writeZigIcons(io, out_path, inputs.items),
         .ico => {
+            const images = try arena.alloc(IcoImage, inputs.items.len);
+            for (images, inputs.items) |*image, input| image.* = try .init(arena, input);
             const file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
             defer file.close(io);
             var buf: [4096]u8 = undefined;
             var file_writer = file.writer(io, &buf);
-            writeIco(&file_writer.interface, inputs.items) catch return file_writer.err.?;
+            writeIco(&file_writer.interface, images) catch return file_writer.err.?;
         },
     }
 }
@@ -172,6 +208,15 @@ pub fn writeIdatZlib(writer: *std.Io.Writer, decoded: DecodedPng, sz: u16) error
     try compressor.finish();
 }
 
+fn allocIdatZlib(allocator: std.mem.Allocator, decoded: DecodedPng, sz: u16) error{OutOfMemory}![]const u8 {
+    var writer: std.Io.Writer.Allocating = try .initCapacity(allocator, 4096);
+    defer writer.deinit();
+    writeIdatZlib(&writer.writer, decoded, sz) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return writer.toOwnedSlice();
+}
+
 /// Write PNG-filtered rows (filter byte 0 + RGBA pixels) for the source image
 /// box-filtered to `sz`.
 fn writeFilteredRows(writer: *std.Io.Writer, decoded: DecodedPng, sz: u16) error{WriteFailed}!void {
@@ -239,9 +284,9 @@ fn boxFilter(
     };
 }
 
-/// Write a multi-size ICO file with BMP/DIB entries.
-fn writeIco(w: *std.Io.Writer, inputs: []const IconInput) error{WriteFailed}!void {
-    const num_entries: u16 = @intCast(inputs.len);
+/// Write a multi-size ICO file.
+fn writeIco(w: *std.Io.Writer, images: []const IcoImage) error{WriteFailed}!void {
+    const num_entries: u16 = @intCast(images.len);
 
     // ICONDIR
     try w.writeInt(u16, 0, .little); // reserved
@@ -250,10 +295,10 @@ fn writeIco(w: *std.Io.Writer, inputs: []const IconInput) error{WriteFailed}!voi
 
     // ICONDIRENTRY for each size
     var offset: u32 = 6 + @as(u32, num_entries) * 16;
-    for (inputs) |input| {
-        const sz = input.target_size;
+    for (images) |image| {
+        const sz = image.size;
         std.debug.assert(sz <= 256);
-        const data_size = icoEntryDataSize(sz);
+        const data_size = image.dataSize();
         try w.writeAll(&.{
             if (sz >= 256) 0 else @as(u8, @intCast(sz)), // width
             if (sz >= 256) 0 else @as(u8, @intCast(sz)), // height
@@ -267,36 +312,43 @@ fn writeIco(w: *std.Io.Writer, inputs: []const IconInput) error{WriteFailed}!voi
         offset += data_size;
     }
 
-    // BMP/DIB data for each size
-    for (inputs) |input| {
-        const sz = input.target_size;
-        const and_mask_row = icoAndMaskRowLen(sz);
-        // BITMAPINFOHEADER
-        try w.writeInt(u32, 40, .little); // header size
-        try w.writeInt(i32, @intCast(sz), .little); // width
-        try w.writeInt(i32, @as(i32, @intCast(sz)) * 2, .little); // height (doubled for ICO: XOR + AND)
-        try w.writeInt(u16, 1, .little); // planes
-        try w.writeInt(u16, 32, .little); // bit count
-        try w.writeInt(u32, 0, .little); // compression (BI_RGB)
-        try w.writeInt(u32, icoEntryDataSize(sz) - 40, .little); // image size
-        try w.writeInt(i32, 0, .little); // x pixels per meter
-        try w.writeInt(i32, 0, .little); // y pixels per meter
-        try w.writeInt(u32, 0, .little); // colors used
-        try w.writeInt(u32, 0, .little); // important colors
-        // Pixel data: bottom-up rows, BGRA byte order
-        try writeBmpPixels(w, input.decoded, sz);
-        // AND mask: all zeros (alpha channel handles transparency)
-        try w.splatByteAll(0, sz * and_mask_row);
-    }
+    for (images) |image| switch (image.data) {
+        .bmp => |decoded| try writeIcoBmp(w, decoded, image.size),
+        .png_idat_zlib => |idat_zlib| {
+            var iter: png.Iterator = .init(image.size, idat_zlib);
+            while (iter.next()) |bytes| try w.writeAll(bytes);
+        },
+    };
 
     try w.flush();
+}
+
+/// Write BMP/DIB data for one ICO entry.
+fn writeIcoBmp(w: *std.Io.Writer, decoded: DecodedPng, sz: u16) error{WriteFailed}!void {
+    const and_mask_row = icoAndMaskRowLen(sz);
+    // BITMAPINFOHEADER
+    try w.writeInt(u32, 40, .little); // header size
+    try w.writeInt(i32, @intCast(sz), .little); // width
+    try w.writeInt(i32, @as(i32, @intCast(sz)) * 2, .little); // height (doubled for ICO: XOR + AND)
+    try w.writeInt(u16, 1, .little); // planes
+    try w.writeInt(u16, 32, .little); // bit count
+    try w.writeInt(u32, 0, .little); // compression (BI_RGB)
+    try w.writeInt(u32, icoBmpSize(sz) - 40, .little); // image size
+    try w.writeInt(i32, 0, .little); // x pixels per meter
+    try w.writeInt(i32, 0, .little); // y pixels per meter
+    try w.writeInt(u32, 0, .little); // colors used
+    try w.writeInt(u32, 0, .little); // important colors
+    // Pixel data: bottom-up rows, BGRA byte order
+    try writeBmpPixels(w, decoded, sz);
+    // AND mask: all zeros (alpha channel handles transparency)
+    try w.splatByteAll(0, sz * and_mask_row);
 }
 
 fn icoAndMaskRowLen(sz: u16) u32 {
     return (@as(u32, sz) + 31) / 32 * 4;
 }
 /// BITMAPINFOHEADER + BGRA pixels + AND mask
-fn icoEntryDataSize(sz: u16) u32 {
+fn icoBmpSize(sz: u16) u32 {
     return 40 + @as(u32, sz) * sz * 4 + icoAndMaskRowLen(sz) * sz;
 }
 
@@ -427,9 +479,9 @@ fn paethPredictor(a: u8, b: u8, c: u8) u8 {
 test "decodePng: all row filters and several IDAT chunks" {
     // made by ImageMagick (libpng picks all 5 row filters) with its IDAT
     // split into 3 chunks; filters.rgba is the image ImageMagick decodes from it
-    const png = @embedFile("testdata/filters.png");
+    const filters_png = @embedFile("testdata/filters.png");
     const expected = @embedFile("testdata/filters.rgba");
-    const decoded = try decodePng(std.testing.allocator, png);
+    const decoded = try decodePng(std.testing.allocator, filters_png);
     defer std.testing.allocator.free(decoded.pixels);
     try std.testing.expectEqual(48, decoded.width);
     try std.testing.expectEqual(48, decoded.height);
@@ -437,19 +489,19 @@ test "decodePng: all row filters and several IDAT chunks" {
 }
 
 test "decodePng: truncated or corrupt input" {
-    const png = @embedFile("testdata/filters.png");
-    for ([_]usize{ 0, 7, 8, 20, 33, 100, png.len - 13, png.len - 1 }) |len| {
-        if (decodePng(std.testing.allocator, png[0..len])) |d| {
+    const filters_png = @embedFile("testdata/filters.png");
+    for ([_]usize{ 0, 7, 8, 20, 33, 100, filters_png.len - 13, filters_png.len - 1 }) |len| {
+        if (decodePng(std.testing.allocator, filters_png[0..len])) |d| {
             std.testing.allocator.free(d.pixels);
             return error.TestExpectedError;
         } else |_| {}
     }
-    var corrupt = png.*;
+    var corrupt = filters_png.*;
     corrupt[200] ^= 1;
     try std.testing.expectError(error.BadPngChunkCrc, decodePng(std.testing.allocator, &corrupt));
 
     // IHDR claiming 65536 x 1, with a valid CRC
-    var huge = png.*;
+    var huge = filters_png.*;
     std.mem.writeInt(u32, huge[16..20], 65536, .big);
     std.mem.writeInt(u32, huge[20..24], 1, .big);
     std.mem.writeInt(u32, huge[29..33], std.hash.Crc32.hash(huge[12..29]), .big);
@@ -503,7 +555,7 @@ test "writeIco layout" {
     const decoded: DecodedPng = .{ .width = 2, .height = 2, .pixels = &pixels };
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeIco(&w, &.{ .{ .decoded = decoded, .target_size = 1 }, .{ .decoded = decoded, .target_size = 2 } });
+    try writeIco(&w, &.{ .{ .size = 1, .data = .{ .bmp = decoded } }, .{ .size = 2, .data = .{ .bmp = decoded } } });
     const ico = w.buffered();
 
     // 6 header + 2*16 entries, then 40 + 1*1*4 + 4 and-mask, then 40 + 2*2*4 + 2*4 and-mask
@@ -525,4 +577,55 @@ test "writeIco layout" {
     try std.testing.expectEqual(24, read(u32, ico[106..110], .little));
     try std.testing.expectEqualSlices(u8, &.{ 11, 10, 9, 12, 15, 14, 13, 16, 3, 2, 1, 4, 7, 6, 5, 8 }, ico[126..142]);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, ico[142..150]);
+}
+
+test "writeIco: PNG entry" {
+    var pixels = [_][4]u8{ .{ 1, 2, 3, 4 }, .{ 5, 6, 7, 8 }, .{ 9, 10, 11, 12 }, .{ 13, 14, 15, 16 } };
+    const decoded: DecodedPng = .{ .width = 2, .height = 2, .pixels = &pixels };
+    const idat_zlib = try allocIdatZlib(std.testing.allocator, decoded, 256);
+    defer std.testing.allocator.free(idat_zlib);
+    var file: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer file.deinit();
+    // the BMP after it checks that the offsets account for the PNG's size
+    try writeIco(&file.writer, &.{
+        .{ .size = 256, .data = .{ .png_idat_zlib = idat_zlib } },
+        .{ .size = 2, .data = .{ .bmp = decoded } },
+    });
+    const ico = file.written();
+
+    const read = std.mem.readInt;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 1, 0, 32, 0 }, ico[6..14]); // 0 means 256
+    const png_size = read(u32, ico[14..18], .little);
+    try std.testing.expectEqual(6 + 32, read(u32, ico[18..22], .little));
+    try std.testing.expectEqual(6 + 32 + png_size, read(u32, ico[34..38], .little));
+    try std.testing.expectEqual(6 + 32 + png_size + icoBmpSize(2), ico.len);
+    try std.testing.expectEqual(40, read(u32, ico[6 + 32 + png_size ..][0..4], .little));
+
+    const image = try decodePng(std.testing.allocator, ico[6 + 32 ..][0..png_size]);
+    defer std.testing.allocator.free(image.pixels);
+    try std.testing.expectEqual(256, image.width);
+    try std.testing.expectEqual(256, image.height);
+    try std.testing.expectEqual(pixels[0], image.pixels[0]);
+    try std.testing.expectEqual(pixels[3], image.pixels[256 * 256 - 1]);
+}
+
+test "IcoImage.init picks the format" {
+    var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    // random pixels don't compress, PNG is smaller even then
+    var pixels: [256 * 256][4]u8 = undefined;
+    var prng: std.Random.DefaultPrng = .init(0);
+    prng.random().bytes(std.mem.sliceAsBytes(&pixels));
+
+    for ([_]u16{ 1, 48, 49, 64, 256 }) |size| {
+        const input: IconInput = .{
+            .decoded = .{ .width = size, .height = size, .pixels = pixels[0 .. @as(usize, size) * size] },
+            .target_size = size,
+        };
+        const image: IcoImage = try .init(arena, input);
+        try std.testing.expectEqual(size > 48, image.data == .png_idat_zlib);
+        if (size > 48) try std.testing.expect(image.dataSize() < icoBmpSize(size));
+    }
 }

@@ -4,7 +4,7 @@ Takes PNG files of your app icon at build time and repackages them for your nati
 
 Supports unique PNG files for each size or, can take any PNG and scale it at build time using a box filter. Source PNGs must be 8-bit RGBA and non-interlaced.
 
-On Windows, it generates a ".ico" file that should be embedded into your app as a resource (see example).
+On Windows, it generates a ".ico" file that should be embedded into your app as a resource (see example). Sizes over 48 are stored as PNG to keep the file small, only Windows Vista and later can read those.
 
 On Linux, the icons are zlib-compressed and embedded in the binary. You can then call the `installDesktop` function which writes the icons as PNG files along with a .desktop entry. It also provides the function `setWmIcons` which decompresses the icon data on the fly to send to the X server's `_NET_WM_ICON` property.
 
@@ -25,7 +25,7 @@ exe.root_module.addImport("myicon", myicon);
 
 // Windows
 const ico = appicon.createWindowsIco(b, appicon_dep, "myapp.ico", &.{
-    .{ .source = b.path("img/icon256.png"), .sizes = &.{ 16, 32, 48, 128 } },
+    .{ .source = b.path("img/icon256.png"), .sizes = &.{ 16, 32, 48, 256 } },
 });
 exe.root_module.addWin32ResourceFile(.{
     .file = b.path("src/myapp.rc"),
